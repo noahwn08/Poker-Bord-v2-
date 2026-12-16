@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="da">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1410">
+  <title>Pokerbord</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>♠️</text></svg>">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Playfair+Display:wght@700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ========== LOBBY ========== -->
+<section id="lobby" class="screen">
+  <div class="lobby-bg"></div>
+  <div class="lobby-card">
+    <div class="brand">
+      <div class="brand-suits"><span>♠</span><span class="r">♥</span><span class="r">♦</span><span>♣</span></div>
+      <h1>Pokerbord</h1>
+      <p>Texas Hold'em med vennerne · kun spillepenge</p>
+    </div>
+
+    <label class="field">
+      <span>Dit navn</span>
+      <input id="nameInput" maxlength="14" autocomplete="nickname" placeholder="F.eks. Noah">
+    </label>
+
+    <div class="field">
+      <span>Vælg avatar</span>
+      <div class="avatar-pick" id="avatarPick"></div>
+    </div>
+
+    <div class="seg" role="tablist">
+      <button class="seg-btn active" data-tab="join">Deltag i bord</button>
+      <button class="seg-btn" data-tab="create">Opret nyt bord</button>
+    </div>
+
+    <div class="pane" id="pane-join">
+      <label class="field">
+        <span>Bordkode</span>
+        <input id="codeInput" maxlength="5" placeholder="5 tegn" autocapitalize="characters" class="code-input">
+      </label>
+      <button id="joinBtn" class="btn btn-gold big">Sæt dig ved bordet</button>
+    </div>
+
+    <div class="pane" id="pane-create" hidden>
+      <div class="grid2">
+        <label class="field"><span>Startbeholdning</span>
+          <select id="setChips">
+            <option value="500">500 kr</option>
+            <option value="1000">1.000 kr</option>
+            <option value="2000">2.000 kr</option>
+            <option value="5000">5.000 kr</option>
+          </select>
+        </label>
+        <label class="field"><span>Start-blinds</span>
+          <select id="setLevel">
+            <option value="0">5 / 10</option>
+            <option value="1">10 / 20</option>
+            <option value="4">25 / 50</option>
+            <option value="5">50 / 100</option>
+          </select>
+        </label>
+        <label class="field"><span>Blinds stiger hvert</span>
+          <select id="setLevelMin">
+            <option value="5">5. minut</option>
+            <option value="10" selected>10. minut</option>
+            <option value="15">15. minut</option>
+            <option value="20">20. minut</option>
+            <option value="30">30. minut</option>
+            <option value="0">Aldrig</option>
+          </select>
+        </label>
+        <label class="field"><span>Tid pr. tur</span>
+          <select id="setTurn">
+            <option value="15">15 sek</option>
+            <option value="25" selected>25 sek</option>
+            <option value="40">40 sek</option>
+            <option value="60">60 sek</option>
+          </select>
+        </label>
+      </div>
+      <button id="createBtn" class="btn btn-gold big">Opret bord</button>
+    </div>
+
+    <p id="lobbyErr" class="err" role="alert"></p>
+  </div>
+</section>
+
+<!-- ========== SPIL ========== -->
+<section id="game" class="screen" hidden>
+  <header class="topbar">
+    <button id="codeBtn" class="code-pill" title="Kopiér invitationslink">
+      <span class="lbl">Bord</span><b id="codeTxt">-----</b><span class="copy">Kopiér link</span>
+    </button>
+    <div class="blinds" id="blindsInfo"></div>
+    <div class="top-actions">
+      <button id="soundBtn" class="icon-btn" title="Lyd til/fra" aria-label="Lyd til/fra">🔊</button>
+      <button id="sideBtn" class="icon-btn side-toggle" title="Chat og statistik" aria-label="Chat og statistik">💬<i id="chatDot" class="dot" hidden></i></button>
+      <button id="leaveBtn" class="icon-btn" title="Forlad bordet" aria-label="Forlad bordet">🚪</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <div class="stage">
+      <div class="table-wrap">
+        <div class="table" id="table">
+          <div class="table-base">
+            <div class="rail">
+              <div class="felt">
+                <div class="felt-line"></div>
+                <div class="felt-logo"><span>♠</span> POKERBORD <span class="r">♥</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="deck" id="deck"></div>
+          <div class="board" id="board"></div>
+          <div class="pot" id="pot"></div>
+          <div class="banner" id="banner"></div>
+          <div id="seats"></div>
+          <div id="bets"></div>
+          <div class="dealer-btn" id="dealerBtn">D</div>
+          <div class="wait-box" id="waitBox" hidden></div>
+          <div class="fx" id="fx"></div>
+        </div>
+      </div>
+      <div class="action-bar" id="actionBar"></div>
+    </div>
+
+    <aside class="side" id="side">
+      <div class="side-tabs">
+        <button class="side-tab active" data-side="chat">Chat</button>
+        <button class="side-tab" data-side="stats">Statistik</button>
+        <button class="side-close" id="sideClose" aria-label="Luk">✕</button>
+      </div>
+      <div class="side-pane" id="side-chat">
+        <div class="chat-log" id="chatLog"></div>
+        <label class="log-toggle"><input type="checkbox" id="showLog" checked> Vis spillets gang</label>
+        <form class="chat-form" id="chatForm" autocomplete="off">
+          <input id="chatInput" maxlength="200" placeholder="Skriv en besked…">
+          <button class="btn btn-small">Send</button>
+        </form>
+      </div>
+      <div class="side-pane" id="side-stats" hidden>
+        <div id="statsBox"></div>
+      </div>
+    </aside>
+  </main>
+</section>
+
+<div class="toast" id="toast"></div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="client.js"></script>
+</body>
+</html>
