@@ -136,6 +136,68 @@ function makeCode(tables) {
   return code;
 }
 
+// ---------------------------------------------------------------------------
+// Dagens penge: hver person har 5.000 kr, som fyldes op hver 24. time.
+// Gemmes i en gratis Upstash-database, hvis UPSTASH_REDIS_REST_URL og
+// UPSTASH_REDIS_REST_TOKEN er sat i Render. Ellers huskes de kun, til serveren sover.
+// ---------------------------------------------------------------------------
+const DAILY = 5000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const KV_URL = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/$/, '');
+const KV_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const wallets = new Map(); // nøgle -> { balance, refillAt }
+const walletKey = (name) => 'poker:wallet:' + name.toLowerCase();
+
+async function kv(cmd) {
+  if (!KV_URL || !KV_TOKEN) return null;
+  const r = await fetch(KV_URL, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${KV_TOKEN}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(cmd),
+  });
+  if (!r.ok) throw new Error('Database-fejl ' + r.status);
+  return (await r.json()).result;
+}
+
+async function loadWallet(name) {
+  const key = walletKey(name);
+  let w = wallets.get(key);
+  if (!w && KV_URL) {
+    try {
+      const raw = await kv(['GET', key]);
+      if (raw) { const d = JSON.parse(raw); w = { balance: Math.max(0, Math.floor(+d.balance || 0)), refillAt: +d.refillAt || 0 }; }
+    } catch (e) { console.error('Kunne ikke hente pung:', e.message); }
+  }
+  if (!w) w = { balance: DAILY, refillAt: Date.now() + DAY_MS };
+  w.key = key;
+  wallets.set(key, w);
+  return w;
+}
+
+/** Fyld op til 5.000 kr, hvis der er gået 24 timer. Giver beløbet, der blev lagt til. */
+function refillIfDue(w) {
+  const now = Date.now();
+  if (now < w.refillAt) return 0;
+  const before = w.balance;
+  if (w.balance < DAILY) w.balance = DAILY;
+  w.refillAt = now + DAY_MS;
+  return w.balance - before;
+}
+
+function saveWallets(list) {
+  const ws = list.filter(Boolean);
+  if (!ws.length || !KV_URL) return;
+  const cmd = ['MSET'];
+  for (const w of ws) cmd.push(w.key, JSON.stringify({ balance: w.balance, refillAt: w.refillAt }));
+  kv(cmd).catch((e) => console.error('Kunne ikke gemme pung:', e.message));
+}
+
+function timeLeft(ms) {
+  const m = Math.max(1, Math.ceil(ms / 60000));
+  const h = Math.floor(m / 60);
+  return h ? `${h} t ${m % 60} min` : `${m} min`;
+}
+
 const cleanName = (s) => String(s || '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, 14);
 
 // ---------------------------------------------------------------------------
@@ -153,6 +215,7 @@ class Table {
       startChips: 500, startLevel: 0, levelMinutes: 10, turnSeconds: 25,
       ...sanitizeSettings(settings),
     };
+    this.settings.startChips = DAILY; // pengene kommer fra hver spillers daglige pung
     this.started = false;
     this.gameStartAt = 0;
     this.level = this.settings.startLevel;
@@ -192,12 +255,13 @@ class Table {
   nameOf(seat) { const p = this.playerAt(seat); return p ? p.name : '?'; }
 
   // ----- spillere -----
-  addPlayer(token, name, avatar, socketId) {
+  addPlayer(token, name, avatar, socketId, wallet) {
     const seat = this.seats.findIndex((s) => s === null);
     if (seat < 0) return null;
+    refillIfDue(wallet);
     const p = {
       token, name, avatar: Math.abs(parseInt(avatar, 10) || 0) % AVATAR_COUNT, seat,
-      chips: this.settings.startChips, buyins: 1, socketId, connected: true,
+      chips: wallet.balance, basis: wallet.balance, wallet, buyins: 1, socketId, connected: true,
       sittingOut: false, left: false, timeouts: 0,
       stats: { hands: 0, won: 0, biggestPot: 0, showdownsWon: 0 },
       joinedAt: Date.now(),
@@ -211,7 +275,19 @@ class Table {
     return p;
   }
 
+  syncWallet(p) {
+    if (!p.wallet) return null;
+    p.wallet.balance = p.chips;
+    return p.wallet;
+  }
+
+  saveAll() {
+    saveWallets([...this.players.values()].map((p) => this.syncWallet(p)));
+  }
+
   removePlayer(p) {
+    saveWallets([this.syncWallet(p)]);
+    p.wallet = null;
     if (this.seats[p.seat] === p.token) this.seats[p.seat] = null;
     this.players.delete(p.token);
     if (this.hostToken === p.token) {
@@ -235,8 +311,27 @@ class Table {
       if (h.toAct === p.seat) this.afterAction(p.seat);
       else if (this.liveSeats().length === 1) this.winByFold(this.liveSeats()[0]);
     }
+    saveWallets([this.syncWallet(p)]);
+    p.wallet = null;
     if (!this.hand || this.hand.results || !this.hand.ps[p.seat]) this.removePlayer(p);
     this.broadcast();
+  }
+
+  /** Giv dagens penge til dem, hvor der er gået 24 timer. */
+  refillSeated() {
+    const changed = [];
+    for (const p of this.players.values()) {
+      if (p.left || !p.wallet) continue;
+      this.syncWallet(p);
+      const add = refillIfDue(p.wallet);
+      if (add > 0 || p.wallet.refillAt > Date.now() + DAY_MS - 5000) changed.push(p.wallet);
+      if (add > 0) {
+        p.chips = p.wallet.balance;
+        p.basis += add;
+        this.system(`${p.name} har fået dagens ${DAILY.toLocaleString('da-DK')} kr`, 'info');
+      }
+    }
+    return changed;
   }
 
   // ----- spilforløb -----
@@ -271,6 +366,7 @@ class Table {
     // fjern spillere der er gået
     for (const p of [...this.players.values()]) if (p.left) this.removePlayer(p);
     if (!this.players.size) return;
+    saveWallets(this.refillSeated());
 
     const seats = this.eligibleSeats();
     if (seats.length < 2) {
@@ -625,8 +721,12 @@ class Table {
     const h = this.hand;
     for (const k in h.ps) {
       const p = this.playerAt(+k);
-      if (p && p.chips === 0 && !p.left) this.system(`${p.name} er løbet tør for chips`, 'info');
+      if (p && p.chips === 0 && !p.left) {
+        const w = p.wallet;
+        this.system(`${p.name} har brugt dagens penge${w ? ` – nye om ${timeLeft(w.refillAt - Date.now())}` : ''}`, 'info');
+      }
     }
+    this.saveAll();
     this.broadcast();
     clearTimeout(this.timers.next);
     this.timers.next = setTimeout(() => { this.timers.next = null; this.startHand(); }, this.wait(delay));
@@ -635,12 +735,19 @@ class Table {
   rebuy(p) {
     const h = this.hand;
     const inLiveHand = h && !h.results && h.ps[p.seat] && !h.ps[p.seat].folded;
-    if (p.chips > 0 || inLiveHand) return false;
-    p.chips = this.settings.startChips;
-    p.buyins++;
+    if (p.chips > 0 || inLiveHand || !p.wallet) return false;
+    this.syncWallet(p);
+    const add = refillIfDue(p.wallet);
+    if (add <= 0) {
+      if (p.socketId) this.io.to(p.socketId).emit('toast', `Du har brugt dagens ${DAILY.toLocaleString('da-DK')} kr. Nye penge om ${timeLeft(p.wallet.refillAt - Date.now())}.`);
+      return false;
+    }
+    p.chips = p.wallet.balance;
+    p.basis += add;
     p.sittingOut = false;
     p.timeouts = 0;
-    this.system(`${p.name} køber ind igen (${this.settings.startChips})`, 'info');
+    saveWallets([p.wallet]);
+    this.system(`${p.name} har fået dagens ${DAILY.toLocaleString('da-DK')} kr`, 'info');
     this.maybeStartNext();
     this.broadcast();
     return true;
@@ -681,7 +788,7 @@ class Table {
         sittingOut: p.sittingOut, left: p.left, isHost: t === this.hostToken, isYou: t === token,
         inHand: !!s, folded: s ? s.folded : false, allIn: s ? s.allIn : false,
         bet: s ? s.bet : 0, action: s ? s.action : null, cards,
-        stats: { ...p.stats, net: p.chips - p.buyins * this.settings.startChips, buyins: p.buyins },
+        stats: { ...p.stats, net: p.chips - (p.basis || 0), buyins: p.buyins },
       };
     });
     const nextLevelAt = this.started && this.settings.levelMinutes
@@ -774,20 +881,41 @@ function createServer() {
       t.broadcast();
     };
 
-    socket.on('create', (data, cb) => {
+    const seatedElsewhere = (name) => {
+      const n = name.toLowerCase();
+      for (const t of tables.values()) for (const p of t.players.values()) if (!p.left && p.name.toLowerCase() === n) return t;
+      return null;
+    };
+    const walletToast = (p) => {
+      const w = p.wallet;
+      if (!w) return;
+      const left = timeLeft(w.refillAt - Date.now());
+      socket.emit('toast', p.chips <= 0
+        ? `Du har brugt dagens penge · nye om ${left}`
+        : p.chips < DAILY
+          ? `Din pung: ${p.chips.toLocaleString('da-DK')} kr · fyldes op til ${DAILY.toLocaleString('da-DK')} kr om ${left}`
+          : `Din pung: ${p.chips.toLocaleString('da-DK')} kr`);
+    };
+
+    socket.on('create', async (data, cb) => {
       if (typeof cb !== 'function') return;
       const name = cleanName(data && data.name);
       if (!name) return cb({ error: 'Skriv dit navn' });
+      if (seatedElsewhere(name)) return cb({ error: 'Du sidder allerede ved et andet bord med det navn' });
+      const wallet = await loadWallet(name);
+      if (seatedElsewhere(name)) return cb({ error: 'Du sidder allerede ved et andet bord med det navn' });
       const code = makeCode(tables);
       const t = new Table(code, io, data && data.settings, onEmpty);
       tables.set(code, t);
       const token = crypto.randomBytes(16).toString('hex');
-      const p = t.addPlayer(token, name, data.avatar, socket.id);
+      const p = t.addPlayer(token, name, data.avatar, socket.id, wallet);
+      saveWallets([wallet]);
       cb({ ok: true, code, token });
       attach(t, p);
+      walletToast(p);
     });
 
-    socket.on('join', (data, cb) => {
+    socket.on('join', async (data, cb) => {
       if (typeof cb !== 'function') return;
       const code = String((data && data.code) || '').toUpperCase().trim();
       const t = tables.get(code);
@@ -799,14 +927,25 @@ function createServer() {
       }
       const name = cleanName(data.name);
       if (!name) return cb({ error: 'Skriv dit navn' });
-      if ([...t.players.values()].some((p) => !p.left && p.name.toLowerCase() === name.toLowerCase())) {
-        return cb({ error: 'Der sidder allerede en med det navn ved bordet' });
-      }
+      const check = () => {
+        if (tables.get(code) !== t) return 'Bordet er lukket';
+        if ([...t.players.values()].some((p) => !p.left && p.name.toLowerCase() === name.toLowerCase())) return 'Der sidder allerede en med det navn ved bordet';
+        if (seatedElsewhere(name)) return 'Du sidder allerede ved et andet bord med det navn';
+        if (!t.seats.includes(null)) return 'Bordet er fuldt (6 spillere)';
+        return null;
+      };
+      let err = check();
+      if (err) return cb({ error: err });
+      const wallet = await loadWallet(name);
+      err = check();
+      if (err) return cb({ error: err });
       const token = crypto.randomBytes(16).toString('hex');
-      const p = t.addPlayer(token, name, data.avatar, socket.id);
+      const p = t.addPlayer(token, name, data.avatar, socket.id, wallet);
       if (!p) return cb({ error: 'Bordet er fuldt (6 spillere)' });
+      saveWallets([wallet]);
       cb({ ok: true, code, token });
       attach(t, p);
+      walletToast(p);
     });
 
     socket.on('start', () => {
